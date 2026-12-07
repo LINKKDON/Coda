@@ -1168,7 +1168,7 @@ final class DownloadManager: ObservableObject {
             let value = DownloadNetworkState(connected: path.status == .satisfied, expensive: path.isExpensive, constrained: path.isConstrained)
             Task { @MainActor in self?.setNetwork(value) }
         }
-        monitor.start(queue: DispatchQueue(label: "wow.caicai.coda.download-network"))
+        monitor.start(queue: DispatchQueue(label: "io.github.linkkdon.coda.download-network"))
         self.monitor = monitor
     }
 

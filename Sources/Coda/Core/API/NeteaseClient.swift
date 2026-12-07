@@ -32,7 +32,7 @@ final class NeteaseClient: @unchecked Sendable {
         return NeteaseClient()
     }()
 
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "api")
+    private static let log = Logger(subsystem: "io.github.linkkdon.coda", category: "api")
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 
@@ -60,6 +60,8 @@ final class NeteaseClient: @unchecked Sendable {
     }
 
     private let session: URLSession
+    /// Only isolated favorite-sync clients supply this; shared transport behavior is unchanged.
+    private let favoriteRequestGuard: (() async throws -> Void)?
 
     func playbackMediaTier(url: String, bitrate: Double?) async -> AudioQuality? {
         await AudioQualityCheck.remoteTier(url: url, session: session, bitrate: bitrate)
@@ -74,7 +76,9 @@ final class NeteaseClient: @unchecked Sendable {
     private var authEpoch: UInt64 = 0
     private let cookieFileURL: URL?
 
-    init(cookieDirectory: URL? = nil, configuration: URLSessionConfiguration? = nil, persistsCookies: Bool = true) {
+    init(cookieDirectory: URL? = nil, configuration: URLSessionConfiguration? = nil, persistsCookies: Bool = true,
+         favoriteRequestGuard: (() async throws -> Void)? = nil) {
+        self.favoriteRequestGuard = favoriteRequestGuard
         deviceID = cookieDirectory.map { Self.loadDeviceID(in: $0) } ?? Self.installationDeviceID
         let config = configuration ?? URLSessionConfiguration.default
         config.httpShouldSetCookies = false
@@ -257,7 +261,8 @@ final class NeteaseClient: @unchecked Sendable {
 
     /// Desktop EAPI profile; explicit overrides apply to both encrypted header and Cookie.
     func eapi(_ path: String, _ payload: [String: Any] = [:],
-              cookieOverrides: [String: String] = [:], absorbResponseCookies: Bool = true) async throws -> Data {
+              cookieOverrides: [String: String] = [:], absorbResponseCookies: Bool = true,
+              onWillWrite: (() async throws -> Void)? = nil) async throws -> Data {
         let authentication = authenticationState
         let now = Date().timeIntervalSince1970
         var header: [String: String] = [
@@ -284,7 +289,8 @@ final class NeteaseClient: @unchecked Sendable {
         // Profile fields must replace stale profile cookies imported from another client.
         request.setValue(cookieHeader(extra: [:], overrides: header), forHTTPHeaderField: "Cookie")
         request.httpBody = Self.encodeForm(form)
-        return try await perform(request, authentication: authentication, absorbResponseCookies: absorbResponseCookies)
+        return try await perform(request, authentication: authentication, absorbResponseCookies: absorbResponseCookies,
+                                 onWillWrite: onWillWrite)
     }
 
     /// A log acknowledgement is not a guarantee that listening history changed.
@@ -357,13 +363,18 @@ final class NeteaseClient: @unchecked Sendable {
         return try await perform(request, authentication: authentication)
     }
 
-    private func perform(_ request: URLRequest, authentication: (epoch: UInt64, binding: String?), absorbResponseCookies: Bool = true) async throws -> Data {
+    private func perform(_ request: URLRequest, authentication: (epoch: UInt64, binding: String?),
+                         absorbResponseCookies: Bool = true, onWillWrite: (() async throws -> Void)? = nil) async throws -> Data {
         try Task.checkCancellation()
         // A request sent without a login carries no account's data, so a login
         // finishing while it is in flight does not make its answer stale.
         let anonymous = authentication.binding == nil
         guard anonymous || isCurrent(authentication) else { throw CancellationError() }
+        try await favoriteRequestGuard?()
+        try await onWillWrite?()
+        if onWillWrite != nil { try Task.checkCancellation() }
         let (data, response) = try await session.data(for: request)
+        try await favoriteRequestGuard?()
         guard anonymous || isCurrent(authentication) else { throw CancellationError() }
         guard let http = response as? HTTPURLResponse else { throw NeteaseAPIError.http(-1) }
         let refreshSucceeded = ["/weapi/login/token/refresh", "/eapi/login/token/refresh"].contains(request.url?.path ?? "")

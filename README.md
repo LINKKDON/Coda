@@ -4,6 +4,10 @@
 
 <h1 align="center">Coda</h1>
 
+> LINKKDON 维护的独立开发分支，基于 [Wow-CaiCai/Coda](https://github.com/Wow-CaiCai/Coda)。应用身份与发布源独立，详见 [Fork 身份说明](docs/development/fork-identity.md)。历史截图与变更记录保留上游原貌，不代表本分支已经发布或完成验证。
+>
+> 增量功能：[播放中红心歌曲跨平台同步](docs/development/cross-platform-likes.md)（源码已实现，默认关闭；已做离线静态检查，待 Apple 环境编译与运行验证）。
+
 <h3 align="center">好的音乐，没有“围墙”</h3>
 
 <p align="center">面向 Mac、iPhone 与 iPad 的原生 SwiftUI 音乐客户端。</p>
@@ -12,9 +16,6 @@
   macOS 15+ · iOS / iPadOS 16+ · 开源免费
 </p>
 
-<p align="center">
-  <a href="https://t.me/+pn4N_e-CBCZiMTc9">加入 Telegram 交流群</a>
-</p>
 
 <p align="center">
   <img src="docs/assets/screenshots/mac/player.png" width="88%" alt="Mac 正在播放：同步歌词与流动背景">
@@ -180,14 +181,14 @@ iPhone 横屏时，音乐库、歌单与专辑变成带倒影的封面流，滑�
 
 ## 下载
 
-前往 [Releases](https://github.com/Wow-CaiCai/Coda/releases) 获取最新版本，更新内容见 [CHANGELOG](CHANGELOG.md)。
+本分支的版本入口为 [LINKKDON/Coda Releases](https://github.com/LINKKDON/Coda/releases)，不再跟随上游更新源。尚无独立 Release 时请从源码构建；历史更新内容见 [CHANGELOG](CHANGELOG.md)。
 
-- **Mac**：使用 ad-hoc 签名，未经公证，首次打开需在「系统设置 › 隐私与安全性」中允许。应用内置自动更新。
+- **Mac**：使用 ad-hoc 签名，未经公证，首次打开需在「系统设置 › 隐私与安全性」中允许。应用内更新默认关闭，配置本分支自己的 Sparkle 密钥后启用。
 - **iPhone / iPad**：提供未签名 IPA，可通过 AltStore 或 SideStore 安装，并添加源以接收更新。
 
 ## 交流
 
-欢迎加入 [Coda Telegram 交流群](https://t.me/+pn4N_e-CBCZiMTc9)，交流使用心得、反馈问题与建议。
+通过本分支的 [Issues](https://github.com/LINKKDON/Coda/issues) 反馈问题与建议；本分支未配置独立交流群。
 
 ## 站在开源的肩膀上
 
@@ -220,12 +221,4 @@ iPhone 横屏时，音乐库、歌单与专辑变成带倒影的封面流，滑�
 
 Coda 以 [AGPL-3.0-or-later](LICENSE) 发布；部分改编文件保留原许可证，并在文件头以 `SPDX-License-Identifier` 标明。
 
-## 支持 Coda
-
-Coda 开源免费。如果它对你有帮助，欢迎自愿捐赠，支持后续开发。
-
-<p align="center">
-  <img src="site/assets/donate-wechat.png" width="30%" alt="Coda 微信支付收款码">
-  <img src="site/assets/donate-alipay.png" width="30%" alt="Coda 支付宝收款码">
-</p>
-<p align="center"><sub>微信扫一扫 · 支付宝扫一扫</sub></p>
+本分支保留原项目及第三方版权、许可证和来源说明；未沿用上游捐赠与社群入口。

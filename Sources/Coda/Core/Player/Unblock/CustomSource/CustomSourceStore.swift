@@ -58,7 +58,7 @@ final class CustomSourceStore: ObservableObject {
     }
 
     static let maximumScriptSize = 5 * 1024 * 1024
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "custom-source")
+    private static let log = Logger(subsystem: "io.github.linkkdon.coda", category: "custom-source")
 
     @Published private(set) var sources: [CustomSource] = []
     @Published private(set) var statuses: [String: Status] = [:]

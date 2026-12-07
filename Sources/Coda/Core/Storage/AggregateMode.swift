@@ -231,7 +231,10 @@ final class AggregateMode: ObservableObject {
                     liked = try await NeteaseAPI.playlistDetail(id: list.id).playlist.tracks.map(\.id)
                 } else { liked = [] }
                 guard accepts(ticket, gate, provider, userID) else { return }
-                if pendingLikes.isEmpty { libraries[provider]?.likedIDs = Set(liked) }
+                if pendingLikes.isEmpty {
+                    libraries[provider]?.likedIDs = Set(liked)
+                    FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
+                }
                 if provider != .netease, let current = libraries[provider]?.playlists {
                     let covered = current.map(PlatformMusicAPI.shared.applyingLikedCover)
                     if covered != current { libraries[provider]?.playlists = covered }
@@ -299,9 +302,17 @@ final class AggregateMode: ObservableObject {
         gates[provider]?.invalidate()
         let like = !isLiked(trackID)
         let userID = libraries[provider]?.userID
+        if !like, FavoriteSyncPreferences.shared.enabled {
+            PlayerService.shared.favoriteSyncUnlikeRequested(trackID: trackID)
+        }
         set(trackID, liked: like, on: provider)
         do {
             try await MusicProviderContext.scope(provider) { try await NeteaseAPI.likeTrack(id: trackID, like: like) }
+            if like, libraries[provider]?.userID == userID, isLiked(trackID) {
+                if FavoriteSyncPreferences.shared.enabled {
+                    PlayerService.shared.favoriteSyncLikeSucceeded(trackID: trackID)
+                }
+            }
         } catch {
             guard libraries[provider]?.userID == userID else { return }
             set(trackID, liked: !like, on: provider)

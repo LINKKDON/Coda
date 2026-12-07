@@ -46,6 +46,8 @@ struct SettingsView: View {
         Form {
             Group {
                 MusicAccountsSection(presentation: accountsPresentation)
+                FavoriteSyncSettingsSection(preferences: FavoriteSyncCoordinator.shared.preferences,
+                                            coordinator: FavoriteSyncCoordinator.shared)
                 #if os(macOS)
 
                 AutoMixSettingsSection()

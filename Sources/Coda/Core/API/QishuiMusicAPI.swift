@@ -60,6 +60,7 @@ final class QishuiMusicAPI: ObservableObject {
     let now: () -> Date
     private let usesSignedPassport: Bool
     private let diagnostics: Bool
+    private let favoriteRequestGuard: (() async throws -> Void)?
     private var diagnosticEvents: [[String: Any]] = []
     typealias VerificationHandler = ([String: Any]) async throws -> Void
     private let verificationHandler: VerificationHandler?
@@ -77,11 +78,12 @@ final class QishuiMusicAPI: ObservableObject {
     var nickname: String { credentials["nickname"] ?? "汽水音乐用户" }
     var isLoggedIn: Bool { !userID.isEmpty && Self.validSessionID(credentials["sessionid"] ?? "") }
 
-    init(configuration: URLSessionConfiguration = .ephemeral, persistsSession: Bool = false, now: @escaping () -> Date = Date.init, usesSignedPassport: Bool = true, verificationHandler: VerificationHandler? = nil, diagnostics: Bool = false) {
+    init(configuration: URLSessionConfiguration = .ephemeral, persistsSession: Bool = false, now: @escaping () -> Date = Date.init, usesSignedPassport: Bool = true, verificationHandler: VerificationHandler? = nil, diagnostics: Bool = false, favoriteRequestGuard: (() async throws -> Void)? = nil) {
         self.persistsSession = persistsSession
         self.now = now
         self.usesSignedPassport = usesSignedPassport
         self.diagnostics = diagnostics
+        self.favoriteRequestGuard = favoriteRequestGuard
         self.verificationHandler = verificationHandler
         configuration.timeoutIntervalForRequest = 20
         configuration.urlCache = nil
@@ -562,6 +564,204 @@ final class QishuiMusicAPI: ObservableObject {
         var payload: [String: Any] = ["media": [["type": "track", "id": trackID]]]
         if liked { payload["scene"] = "" }
         try await writeCollection("media", payload: payload, save: liked)
+    }
+
+    // MARK: Account-bound favorite sync
+
+    /// A local cursor chain, independent of the currently selected global music provider.
+    func favoriteSearchSongs(keyword: String, limit: Int = 100) async throws -> [ProviderSong] {
+        guard isLoggedIn else { throw QishuiError.expiredLogin }
+        let account = credentials
+        let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, keyword.count <= 500 else { return [] }
+        let limit = min(max(limit, 1), 100)
+        var page = CursorPage()
+        while page.resources.count < limit, page.more {
+            guard page.cursors.count < 200, page.cursors.insert(page.cursor).inserted else { throw QishuiError.invalidResponse }
+            let body = try await favoriteSignedPCRequest(path: "/luna/pc/search/track",
+                parameters: ["q": keyword, "cursor": page.cursor, "count": "20"], account: account)
+            guard let groups = body["result_groups"] as? [[String: Any]] else { throw QishuiError.invalidResponse }
+            for group in groups {
+                guard let resources = group["data"] as? [[String: Any]] else { throw QishuiError.invalidResponse }
+                for resource in resources {
+                    if let track = Self.trackEntity(resource), !Self.string(track["id"]).isEmpty,
+                       page.seen.insert(Self.string(track["id"])).inserted { page.resources.append(track) }
+                }
+            }
+            let pagination = groups.first { Self.boolean($0["has_more"]) } ?? groups.first
+            page.more = Self.boolean(pagination?["has_more"] ?? body["has_more"])
+            let next = Self.string(pagination?["next_cursor"] ?? body["next_cursor"] ?? body["cursor"])
+            guard !page.more || (!next.isEmpty && !page.cursors.contains(next)) else { throw QishuiError.invalidResponse }
+            page.cursor = next
+        }
+        return page.resources.prefix(limit).compactMap(Self.song)
+    }
+
+    /// Remote state only. The account value is fixed across discovery, fallback and every page.
+    func favoriteIsLiked(nativeID: String) async throws -> Bool {
+        let account = try favoriteAccount(nativeID: nativeID)
+        let reference = try await favoritePlaylist(account: account)
+        do {
+            return try await favoritePlaylistContains(nativeID, reference: reference, host: .pc, account: account)
+        } catch QishuiError.invalidResponse {
+            return try await favoritePlaylistContains(nativeID, reference: reference, host: .app, account: account)
+        }
+    }
+
+    /// One target-state write; read-before-write and confirmation belong to the sync client.
+    func favoriteEnsureLiked(nativeID: String, onWillWrite: (() async throws -> Void)? = nil) async throws {
+        let account = try favoriteAccount(nativeID: nativeID)
+        let body = try await signedPCPost(path: "/luna/pc/me/collection/media",
+            payload: ["media": [["type": "track", "id": nativeID]], "scene": ""], account: account, onWillWrite: onWillWrite)
+        guard Self.string(body["status_code"]) == "0" ||
+              (body["status_code"] == nil && body["status_info"] is [String: Any]) else {
+            throw QishuiError.invalidResponse
+        }
+    }
+
+    private func favoriteAccount(nativeID: String) throws -> [String: String] {
+        guard isLoggedIn else { throw QishuiError.expiredLogin }
+        guard !nativeID.isEmpty, nativeID != "0", nativeID.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw MusicProviderError.missingTrack
+        }
+        return credentials
+    }
+
+    private func favoritePlaylist(account: [String: String]) async throws -> QishuiPlaylistReference {
+        var cursor = "", visited = Set<String>(), reference: QishuiPlaylistReference?
+        repeat {
+            guard visited.count < 200, visited.insert(cursor).inserted else { throw QishuiError.invalidResponse }
+            let response = try await favoriteRequest(host: .pc, path: "/luna/pc/me/playlist", query: [
+                "aid": "386088", "iid": "27960026095955", "version_code": "30020100", "cursor": cursor, "count": "50"
+            ], account: account)
+            let body = response["data"] as? [String: Any] ?? response
+            guard let rows = body["playlists"] as? [[String: Any]] else { throw QishuiError.invalidResponse }
+            for row in rows {
+                guard let item = Self.playlist(row)?.qishui else { throw QishuiError.invalidResponse }
+                if item.type == 1 {
+                    guard reference == nil || reference?.playlistID == item.playlistID else { throw QishuiError.invalidResponse }
+                    reference = item
+                }
+            }
+            let hasMore = try Self.favoriteHasMore(body)
+            if !hasMore {
+                guard let reference else { throw QishuiError.invalidResponse }
+                return reference
+            }
+            cursor = Self.string(body["next_cursor"])
+            guard !cursor.isEmpty else { throw QishuiError.invalidResponse }
+        } while true
+    }
+
+    private func favoritePlaylistContains(_ nativeID: String, reference: QishuiPlaylistReference,
+                                          host: Host, account: [String: String]) async throws -> Bool {
+        var cursor = "", visited = Set<String>(), ids = Set<String>(), trackCount: Int?
+        repeat {
+            guard visited.count < 200, visited.insert(cursor).inserted else { throw QishuiError.invalidResponse }
+            let response: [String: Any]
+            if host == .pc {
+                response = try await favoriteRequest(host: .pc, path: "/luna/pc/playlist/detail", query: [
+                    "aid": "386088", "playlist_id": reference.playlistID, "cursor": cursor, "count": "50",
+                    "app_name": "luna_pc", "device_platform": "windows", "version_code": "30030000"
+                ], account: account, userAgent: "LunaPC/3.3.0(359450208)")
+            } else {
+                response = try await favoriteRequest(host: .app, path: "/luna/playlist/detail", payload: [
+                    "playlist_id": reference.playlistID, "playlist_type": reference.type, "cursor": cursor, "count": 50
+                ], account: account)
+            }
+            let body = response["data"] as? [String: Any] ?? response
+            if let metadata = body["playlist"] as? [String: Any],
+               let count = metadata["count_tracks"] ?? metadata["track_count"] {
+                guard let parsed = Int(Self.string(count)), parsed >= 0 else { throw QishuiError.invalidResponse }
+                if let trackCount, trackCount != parsed { throw QishuiError.invalidResponse }
+                trackCount = parsed
+            }
+            let hasMore = try Self.favoriteHasMore(body)
+            guard let rows = body["media_resources"] as? [[String: Any]] else {
+                // Protobuf can omit an empty list, but only a known complete count proves absence.
+                guard body["media_resources"] == nil || body["media_resources"] is NSNull,
+                      !hasMore, trackCount == ids.count else { throw QishuiError.invalidResponse }
+                return ids.contains(nativeID)
+            }
+            for row in rows {
+                if let track = Self.trackEntity(row) {
+                    let id = Self.string(track["id"])
+                    guard !id.isEmpty else { throw QishuiError.invalidResponse }
+                    ids.insert(id)
+                } else {
+                    let entity = row["entity"] as? [String: Any] ?? row
+                    guard entity["video"] is [String: Any] || entity["ugc_video"] is [String: Any] else {
+                        throw QishuiError.invalidResponse
+                    }
+                }
+            }
+            if !hasMore {
+                let found = ids.contains(nativeID)
+                guard found || (trackCount.map({ $0 == ids.count }) ?? true) else { throw QishuiError.invalidResponse }
+                return found
+            }
+            cursor = Self.string(body["next_cursor"])
+            guard !cursor.isEmpty else { throw QishuiError.invalidResponse }
+        } while true
+    }
+
+    private static func favoriteHasMore(_ body: [String: Any]) throws -> Bool {
+        guard let value = body["has_more"] else {
+            guard string(body["next_cursor"]).isEmpty else { throw QishuiError.invalidResponse }
+            return false // Protobuf omits the default false value.
+        }
+        let text = string(value).lowercased()
+        guard ["0", "1", "false", "true"].contains(text) else { throw QishuiError.invalidResponse }
+        let more = boolean(value)
+        guard more || string(body["next_cursor"]).isEmpty else { throw QishuiError.invalidResponse }
+        return more
+    }
+
+    private func favoriteRequest(host: Host, path: String, query: [String: String] = [:],
+                                 payload: [String: Any]? = nil, account: [String: String], userAgent: String? = nil) async throws -> [String: Any] {
+        var components = URLComponents(string: host.rawValue + path)!
+        components.queryItems = query.sorted { $0.key < $1.key }.map { .init(name: $0.key, value: $0.value) }
+        var request = URLRequest(url: components.url!)
+        request.setValue(userAgent ?? (host == .pc ? "LunaPC/3.0.0(290101097)" : "Luna/19.1.0 Android"), forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(Self.accountCookie(account), forHTTPHeaderField: "Cookie")
+        if let payload {
+            request.httpMethod = "POST"
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            request.setValue(request.httpBody!.md5Hex().uppercased(), forHTTPHeaderField: "X-SS-STUB")
+        }
+        let (data, response) = try await favoriteData(for: request, account: account)
+        guard let http = response as? HTTPURLResponse else { throw QishuiError.invalidResponse }
+        if [401, 403].contains(http.statusCode) { throw QishuiError.expiredLogin }
+        guard (200..<300).contains(http.statusCode) else { throw QishuiError.business(http.statusCode) }
+        guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QishuiError.invalidResponse }
+        do { try Self.validate(body) }
+        catch QishuiError.business(1000016) { throw QishuiError.expiredLogin }
+        return body
+    }
+
+    /// Dedicated transport: existing login/search/playback paths never invoke this guard.
+    func favoriteData(for request: URLRequest, account: [String: String],
+                      onWillWrite: (() async throws -> Void)? = nil) async throws -> (Data, URLResponse) {
+        try await checkFavoriteRequest(account: account)
+        try await onWillWrite?()
+        let result: (Data, URLResponse)
+        do { result = try await session.data(for: request, delegate: QishuiNoRedirect()) }
+        catch {
+            try await checkFavoriteRequest(account: account)
+            throw error
+        }
+        try await checkFavoriteRequest(account: account)
+        return result
+    }
+
+    private func checkFavoriteRequest(account: [String: String]) async throws {
+        try Task.checkCancellation()
+        guard isCurrentSession(account) else { throw CancellationError() }
+        try await favoriteRequestGuard?()
+        try Task.checkCancellation()
+        guard isCurrentSession(account) else { throw CancellationError() }
     }
 
     enum CollectionKind: String { case playlist, album, artist }

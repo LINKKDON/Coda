@@ -1,0 +1,133 @@
+name: iOS Release IPA
+run-name: iOS Release · ${{ github.ref_name }} · ${{ github.run_number }}
+
+on:
+  push:
+    branches: [linkkdon-independent]
+    paths:
+      - ".github/workflows/ios-release.yml"
+      - "Config/**"
+      - "Sources/**"
+      - "ios/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - "Scripts/app-identity.sh"
+      - "Scripts/check-product-identity.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Use the same pinned toolchain as the existing CI/release workflows.
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  ios-release:
+    name: Build iOS Release IPA (unsigned)
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check product identity and pinned Xcode
+        run: |
+          set -euo pipefail
+          python3 Scripts/check-product-identity.py
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+          swift --version
+          source Scripts/app-identity.sh
+          [ "$GITHUB_REPOSITORY" = "$REPO" ] || { echo "Build repository mismatch" >&2; exit 1; }
+          VERSION=$(awk -F ' = ' '/^MARKETING_VERSION = / {print $2; exit}' 'Sources/iOS&iPadOS/Config/Shared.xcconfig')
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid iOS marketing version" >&2; exit 1; }
+          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          echo "BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Build iOS device app in Release configuration
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            -resultBundlePath "$RUNNER_TEMP/ios-release.xcresult" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build 2>&1 | tee dist/ios-build.log
+
+      - name: Validate and package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          PLIST="$APP/Info.plist"
+          [ -d "$APP" ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" = "$BUNDLE_ID" ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "$VERSION" ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")" = "$BUILD_NUMBER" ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$PLIST")" = 'iPhoneOS' ]
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
+          [ -x "$APP/$EXECUTABLE" ]
+          file "$APP/$EXECUTABLE"
+          mkdir -p "$RUNNER_TEMP/ios-package/Payload"
+          ditto "$APP" "$RUNNER_TEMP/ios-package/Payload/CodaIOS.app"
+          IPA="$APP_NAME-iOS-$VERSION-$SHORT_SHA.ipa"
+          (cd "$RUNNER_TEMP/ios-package" && zip -qry "$GITHUB_WORKSPACE/dist/$IPA" Payload)
+          (cd dist && shasum -a 256 "$IPA" > "$IPA.sha256")
+          python3 - <<'PY'
+          import json, os, pathlib
+          metadata = {key: os.environ[key] for key in (
+              'GITHUB_REPOSITORY', 'GITHUB_SHA', 'GITHUB_REF_NAME', 'GITHUB_RUN_ID',
+              'VERSION', 'BUILD_NUMBER', 'BUNDLE_ID')}
+          metadata.update(configuration='Release', platform='iOS', signed=False)
+          pathlib.Path('dist/build-info.json').write_text(json.dumps(metadata, indent=2) + '\n')
+          PY
+          {
+            echo '## iOS Release IPA'
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Version: \`$VERSION ($BUILD_NUMBER)\`"
+            echo "- Bundle: \`$BUNDLE_ID\`"
+            echo '- Platform: iPhone / iPad, iOS 16+'
+            echo '- Unsigned IPA: sign with your own certificate/provisioning profile before installation.'
+            echo '- No Mac app was built or published. No GitHub Release/tag was created.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload iOS release package
+        id: ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-Release-${{ github.run_number }}
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+            dist/build-info.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Link package in run summary
+        run: printf '\n[Download iOS Release artifact](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          ARTIFACT_URL: ${{ steps.ipa.outputs.artifact-url }}
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-Logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            dist/ios-build.log
+            ${{ runner.temp }}/ios-release.xcresult
+          if-no-files-found: ignore
+          retention-days: 7

@@ -27,11 +27,18 @@ final class KugouMusicAPI {
     private let session: URLSession
     private let playbackCredentials: [String: String]?
     private let playlistCredentials: [String: String]?
+    // Opt-in account binding for favorite sync only. Existing callers retain their
+    // original shared-auth behavior when this snapshot is absent.
+    private let favoriteCredentials: [String: String]?
+    private let favoriteRequestGuard: (() async throws -> Void)?
     private var registeredPlaylistDFID: String?
 
-    init(configuration: URLSessionConfiguration? = nil, playbackCredentials: [String: String]? = nil, playlistCredentials: [String: String]? = nil) {
+    init(configuration: URLSessionConfiguration? = nil, playbackCredentials: [String: String]? = nil, playlistCredentials: [String: String]? = nil,
+         favoriteCredentials: [String: String]? = nil, favoriteRequestGuard: (() async throws -> Void)? = nil) {
         self.playbackCredentials = playbackCredentials
-        self.playlistCredentials = playlistCredentials
+        self.playlistCredentials = favoriteCredentials ?? playlistCredentials
+        self.favoriteCredentials = favoriteCredentials
+        self.favoriteRequestGuard = favoriteRequestGuard
         let config = configuration ?? URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 18
         config.httpShouldSetCookies = false
@@ -203,6 +210,187 @@ final class KugouMusicAPI {
         }
     }
 
+    // MARK: - Account-bound favorite sync (never consults shared authentication)
+
+    private func favoriteIdentity() throws -> PlaylistIdentity {
+        guard favoriteCredentials != nil else { throw MusicProviderError.unsupported }
+        try requirePlaylistLogin()
+        return playlistIdentity
+    }
+
+    private static func favoriteSongResource(_ song: ProviderSong) throws -> [String: Any] {
+        var resource = try playlistSongResource(song)
+        if let mixSongID = song.kugouMixSongID, !mixSongID.isEmpty {
+            guard let id = Int(mixSongID), id > 0 else { throw MusicProviderError.missingTrack }
+            resource["mixsongid"] = id
+        }
+        return resource
+    }
+
+    /// A native favorite ID is the recording hash, not ProviderSong's synthetic ID.
+    /// Read every page before answering false; malformed/incomplete data is an error.
+    func favoriteIsLiked(nativeID: String) async throws -> Bool {
+        guard !nativeID.isEmpty else { throw MusicProviderError.missingTrack }
+        let rows = try await favoritePlaylistRows()
+        let hashes = try rows.map { row -> String in
+            let hash = Self.string(row["hash"] ?? row["Hash"] ?? row["file_hash"] ?? row["FileHash"] ?? row["audio_hash"])
+            guard !hash.isEmpty else { throw ProviderRequestError.decoding("酷狗喜欢歌曲缺少 hash") }
+            return hash.lowercased()
+        }
+        return hashes.contains(nativeID.lowercased())
+    }
+
+    func favoriteSongs() async throws -> [ProviderSong] {
+        try await favoritePlaylistRows().map { row in
+            guard let song = Self.mapCloudPlaylistTrack(row), song.kugouHash?.isEmpty == false else {
+                throw ProviderRequestError.decoding("酷狗喜欢歌曲格式异常")
+            }
+            return song
+        }
+    }
+
+    /// Only the positive operation exists here. The caller owns read-before-write
+    /// and readback; this method sends exactly one add_song, never a toggle/delete.
+    func favoriteEnsureLiked(song: ProviderSong, onWillWrite: (() async throws -> Void)? = nil) async throws {
+        _ = try Self.favoriteSongResource(song)
+        let listID = try await favoriteLikedListID()
+        try await addSongs(listID: listID, songs: [song], onWillWrite: onWillWrite)
+    }
+
+    private func favoriteLikedListID() async throws -> Int {
+        let auth = try favoriteIdentity()
+        let rows = try await favoriteRows("/v7/get_all_list", rowKeys: ["lists", "list", "info", "listinfo", "collection_list", "playlist"],
+            params: ["total_ver": "979", "type": "2"], body: ["total_ver": 979, "type": 2])
+        let names = ["我喜欢", "我的喜欢", "我喜欢的音乐", "喜欢的音乐"]
+        var matches = Set<Int>()
+        for row in rows {
+            guard let item = Self.mapPlaylist(row, accountUserID: auth.userId) else {
+                throw ProviderRequestError.decoding("酷狗账号歌单格式异常")
+            }
+            if item.isOwned == true, names.contains(item.name) { matches.insert(item.id) }
+        }
+        guard matches.count == 1, let id = matches.first else {
+            throw ProviderRequestError.decoding("未能唯一确定酷狗「我喜欢」歌单")
+        }
+        return id
+    }
+
+    private func favoritePlaylistRows() async throws -> [[String: Any]] {
+        let listID = try await favoriteLikedListID()
+        return try await favoriteRows("/v4/get_list_all_file", rowKeys: ["songs", "songlist", "list", "info", "files"],
+            params: ["listid": "\(listID)"], body: ["listid": "\(listID)", "area_code": 1,
+                "show_relate_goods": 0, "allplatform": 1, "show_cover": 1, "type": 0])
+    }
+
+    private struct FavoritePage {
+        let rows: [[String: Any]]
+        let total: Int?
+    }
+
+    /// Deliberately do not use deepArrays: an unrelated nested array or a missing
+    /// collection is not evidence that an account has no favorites.
+    private static func favoritePage(_ json: [String: Any], rowKeys: [String]) throws -> FavoritePage {
+        try validatePlaylistMutation(json)
+        let containers = (json["data"] as? [String: Any]).map { [$0, json] } ?? [json]
+        var rows: [[String: Any]]?
+        for container in containers where rows == nil {
+            for key in rowKeys where container[key] != nil {
+                guard let value = container[key] as? [[String: Any]] else {
+                    throw ProviderRequestError.decoding("酷狗喜欢列表格式异常")
+                }
+                rows = value
+                break
+            }
+        }
+        if rows == nil { rows = json["data"] as? [[String: Any]] }
+        guard let rows else { throw ProviderRequestError.decoding("酷狗未明确返回喜欢列表") }
+        var total: Int?
+        for container in containers where total == nil {
+            for key in ["total", "count", "total_count"] where container[key] != nil {
+                guard let value = Int(string(container[key])), value >= 0 else {
+                    throw ProviderRequestError.decoding("酷狗喜欢列表总数异常")
+                }
+                total = value
+                break
+            }
+        }
+        return FavoritePage(rows: rows, total: total)
+    }
+
+    private func favoriteRows(_ path: String, rowKeys: [String], params: [String: String], body: [String: Any]) async throws -> [[String: Any]] {
+        var rows: [[String: Any]] = []
+        var expectedTotal: Int?
+        var seenPages = Set<Data>()
+        // A safety limit fails explicitly rather than silently returning a prefix.
+        for page in 1...10_000 {
+            let auth = try favoriteIdentity()
+            var query = params
+            query["page"] = "\(page)"; query["pagesize"] = "200"
+            var payload = body
+            payload["page"] = page; payload["pagesize"] = 200
+            payload["userid"] = Int(auth.userId) ?? 0; payload["token"] = auth.token
+            let json = try await cloudlistRequest(path, params: query, data: payload)
+            let result = try Self.favoritePage(json, rowKeys: rowKeys)
+            if let total = result.total {
+                guard expectedTotal == nil || expectedTotal == total else {
+                    throw ProviderRequestError.decoding("酷狗喜欢列表在分页期间发生变化，请重试")
+                }
+                expectedTotal = total
+            }
+            if result.rows.isEmpty {
+                guard expectedTotal == nil || rows.count == expectedTotal else {
+                    throw ProviderRequestError.decoding("酷狗喜欢列表未完整返回")
+                }
+                return rows
+            }
+            let fingerprint = try JSONSerialization.data(withJSONObject: result.rows, options: [.sortedKeys])
+            guard seenPages.insert(fingerprint).inserted else {
+                throw ProviderRequestError.decoding("酷狗喜欢列表重复返回同一页")
+            }
+            rows.append(contentsOf: result.rows)
+            if let expectedTotal {
+                guard rows.count <= expectedTotal else { throw ProviderRequestError.decoding("酷狗喜欢列表总数不一致") }
+                if rows.count == expectedTotal { return rows }
+            }
+            // Short pages are not an end marker: some services cap pagesize.
+        }
+        throw ProviderRequestError.decoding("酷狗喜欢列表超过分页上限，未完整读取")
+    }
+
+    /// Match candidates use only this instance's credentials, with no global
+    /// device preparation, shared-cookie fallback, or error-swallowing retry.
+    func favoriteSearchSongs(keyword: String, limit: Int = 30) async throws -> [ProviderSong] {
+        let target = min(max(limit, 1), 300)
+        var songs: [ProviderSong] = []
+        var seen = Set<String>()
+        for page in 1...40 {
+            let auth = try favoriteIdentity()
+            var params = ["appid": upstreamAppID, "clientver": upstreamClientVersion, "uuid": "-",
+                "clienttime": "\(Int(Date().timeIntervalSince1970))", "mid": auth.mid, "dfid": auth.dfid,
+                "userid": auth.userId, "token": auth.token, "keyword": keyword,
+                "page": "\(page)", "pagesize": "\(min(target, 30))", "privilegefilter": "0",
+                "area_code": "1", "dopicfull": "1", "iscorrection": "1", "nocollect": "0", "platform": "AndroidFilter"]
+            params["signature"] = upstreamAndroidSignature(params: params, data: "")
+            let response = try await request("/v2/search/song", baseURL: gateway, method: "GET", params: params, body: nil,
+                headers: ["User-Agent": androidUA, "x-router": "complexsearch.kugou.com",
+                    "kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1", "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+                    "dfid": auth.dfid, "mid": auth.mid, "Cookie": auth.cookieHeader])
+            let result = try Self.favoritePage(response.json, rowKeys: ["lists", "info", "songs", "song", "list"])
+            if result.rows.isEmpty { return songs }
+            let before = songs.count
+            for row in result.rows {
+                guard let song = Self.mapCompleteTrack(row), let hash = song.kugouHash, !hash.isEmpty else {
+                    throw ProviderRequestError.decoding("酷狗匹配歌曲缺少 hash 或元数据")
+                }
+                if seen.insert(hash.lowercased()).inserted { songs.append(song) }
+                if songs.count == target { return songs }
+            }
+            guard songs.count > before else { throw ProviderRequestError.decoding("酷狗搜索重复返回同一页") }
+            if let total = result.total, songs.count >= total { return songs }
+        }
+        throw ProviderRequestError.decoding("酷狗搜索超过分页上限")
+    }
+
     // Protocol reference: MakcRe/KuGouMusicApi module/playlist_{add,tracks_add,del}.js.
     static func validatePlaylistMutation(_ json: [String: Any]) throws {
         let code = int(json["error_code"] ?? json["errcode"] ?? json["code"])
@@ -289,15 +477,19 @@ final class KugouMusicAPI {
                 "mixsongid": Int(song.kugouAlbumAudioId ?? "") ?? 0]
     }
 
-    func addSongs(listID: Int, songs: [ProviderSong]) async throws {
+    func addSongs(listID: Int, songs: [ProviderSong], onWillWrite: (() async throws -> Void)? = nil) async throws {
         try await preparePlaylistDevice()
         guard !songs.isEmpty else { return }
         let auth = playlistIdentity
-        let resources = try songs.map(Self.playlistSongResource)
+        let resources = try songs.map { song in
+            if favoriteCredentials != nil { return try Self.favoriteSongResource(song) }
+            return try Self.playlistSongResource(song)
+        }
         let json = try await cloudlistRequest("/v6/add_song",
             params: ["last_time": "\(Int(Date().timeIntervalSince1970))", "last_area": "gztx"],
             data: ["userid": Int(auth.userId) ?? 0, "token": auth.token, "listid": listID,
-                   "list_ver": 0, "type": 0, "slow_upload": 1, "scene": "false;null", "data": resources])
+                   "list_ver": 0, "type": 0, "slow_upload": 1, "scene": "false;null", "data": resources],
+            onWillWrite: onWillWrite)
         try Self.validatePlaylistMutation(json)
     }
 
@@ -1801,7 +1993,7 @@ final class KugouMusicAPI {
         request.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
         request.setValue("https://www.kugou.com/", forHTTPHeaderField: "Referer")
         request.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await favoriteData(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { return (nil, 0, -1, nil) }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let status = Self.deepInt(json, names: ["status", "result"])
@@ -1866,7 +2058,7 @@ final class KugouMusicAPI {
         var request = URLRequest(url: comps.url!)
         request.setValue(androidUA, forHTTPHeaderField: "User-Agent")
         request.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await favoriteData(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { return (nil, 0, -1, nil) }
         var text = String(data: data, encoding: .utf8) ?? ""
         text = text.replacingOccurrences(of: "<!--KG_TAG_RES_START-->", with: "").replacingOccurrences(of: "<!--KG_TAG_RES_END-->", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2491,15 +2683,17 @@ final class KugouMusicAPI {
     private enum SignType { case android, web }
     struct RawResponse { let json: [String: Any]; let rawData: Data }
 
-    private func cloudlistRequest(_ path: String, params: [String: String], data: [String: Any]) async throws -> [String: Any] {
+    private func cloudlistRequest(_ path: String, params: [String: String], data: [String: Any],
+                                  onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
         let body = try JSONSerialization.data(withJSONObject: data)
-        return try await playlistRequest(path, params: params, dataRaw: body).json
+        return try await playlistRequest(path, params: params, dataRaw: body, onWillWrite: onWillWrite).json
     }
 
     // Account writes and device registration must use the token issuer's 3116 identity.
     // The signature includes the exact bytes sent, including base64 registration bodies.
     private func playlistRequest(_ path: String, baseURL: String? = nil, params: [String: String],
-                                 dataRaw: Data, headers: [String: String] = [:]) async throws -> RawResponse {
+                                 dataRaw: Data, headers: [String: String] = [:],
+                                 onWillWrite: (() async throws -> Void)? = nil) async throws -> RawResponse {
         let auth = playlistIdentity
         var final = ["appid": appid, "clientver": clientver, "uuid": "-",
                      "clienttime": "\(Int(Date().timeIntervalSince1970))", "mid": auth.mid, "dfid": auth.dfid,
@@ -2511,7 +2705,8 @@ final class KugouMusicAPI {
             "dfid": auth.dfid, "mid": auth.mid, "clienttime": final["clienttime"] ?? "",
             "Content-Type": "application/json", "Cookie": auth.cookieHeader]
         headers.forEach { requestHeaders[$0.key] = $0.value }
-        return try await request(path, baseURL: baseURL ?? gateway, method: "POST", params: final, body: dataRaw, headers: requestHeaders)
+        return try await request(path, baseURL: baseURL ?? gateway, method: "POST", params: final, body: dataRaw,
+            headers: requestHeaders, onWillWrite: onWillWrite)
     }
 
     private func gatewayRequest(_ path: String, baseURL: String? = nil, method: String = "GET", signType: SignType = .android, params: [String: String] = [:], data: [String: Any]? = nil, dataRaw: Data? = nil, headers: [String: String] = [:], responseAsData: Bool = false) async throws -> RawResponse {
@@ -2609,7 +2804,34 @@ final class KugouMusicAPI {
         return headers
     }
 
-    private func request(_ path: String, baseURL: String, method: String, params: [String: String], body: Data?, headers: [String: String]) async throws -> RawResponse {
+    /// The hook is opt-in and surrounds the actual URLSession suspension, not
+    /// merely a multi-request public operation. Recheck even when transport fails.
+    private func favoriteData(for request: URLRequest, onWillWrite: (() async throws -> Void)? = nil) async throws -> (Data, URLResponse) {
+        guard favoriteCredentials != nil else { return try await session.data(for: request) }
+        guard let favoriteRequestGuard else { throw ProviderRequestError.unknown("酷狗账号绑定缺少会话检查") }
+        try await favoriteRequestGuard()
+        try Task.checkCancellation()
+        // Only add_song supplies this dispatch hook; reads and device setup do
+        // not mark a mutation. A throwing hook prevents the actual POST.
+        // The caller's hook performs its final session/admission check and marks
+        // dispatch atomically; do not insert another async hop after it.
+        try await onWillWrite?()
+        try Task.checkCancellation()
+        let result: (Data, URLResponse)
+        do {
+            result = try await session.data(for: request)
+        } catch {
+            try await favoriteRequestGuard()
+            try Task.checkCancellation()
+            throw error
+        }
+        try await favoriteRequestGuard()
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func request(_ path: String, baseURL: String, method: String, params: [String: String], body: Data?, headers: [String: String],
+                         onWillWrite: (() async throws -> Void)? = nil) async throws -> RawResponse {
         guard var comps = URLComponents(string: baseURL + path) else { throw ProviderRequestError.network }
         comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = comps.url else { throw ProviderRequestError.network }
@@ -2617,7 +2839,7 @@ final class KugouMusicAPI {
         request.httpMethod = method
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.httpBody = body
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await favoriteData(for: request, onWillWrite: onWillWrite)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw ProviderRequestError.network }
         let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         return RawResponse(json: json, rawData: data)
@@ -2663,7 +2885,7 @@ final class KugouMusicAPI {
         var request = URLRequest(url: url)
         request.setValue(ua, forHTTPHeaderField: "User-Agent")
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await favoriteData(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ProviderRequestError.network }
         return obj
@@ -2673,7 +2895,7 @@ final class KugouMusicAPI {
         var request = URLRequest(url: url)
         request.setValue(ua, forHTTPHeaderField: "User-Agent")
         request.setValue("https://www.kugou.com/", forHTTPHeaderField: "Referer")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await favoriteData(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let text = String(data: data, encoding: .utf8) else { throw ProviderRequestError.network }
         return text

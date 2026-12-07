@@ -50,7 +50,7 @@ public final class ShakeOrientationController {
     private var generatesOrientationNotifications = false
     private var lastSwitch: TimeInterval = 0
     private var savedShakeToEdit: Bool?
-    private let log = Logger(subsystem: "wow.caicai.coda", category: "ShakeToRotate")
+    private let log = Logger(subsystem: "io.github.linkkdon.coda", category: "ShakeToRotate")
 
     private var observers: [AnyCancellable] = []
 

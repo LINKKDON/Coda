@@ -43,6 +43,14 @@ enum BodianError: LocalizedError, Equatable {
     }
 }
 
+/// Favorite requests must not replay a signed write or carry account data across a redirect.
+private final class BodianFavoriteNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 @MainActor
 final class BodianMusicAPI {
     static let shared = BodianMusicAPI(persistsSession: true)
@@ -59,6 +67,8 @@ final class BodianMusicAPI {
     private let session: URLSession
     private let persistsSession: Bool
     private let now: () -> Date
+    private let favoriteRequestGuard: (() async throws -> Void)?
+    private var favoritePlaylistSnapshot: (account: [String: String], id: String)?
     let deviceID: String
     private(set) var credentials: [String: String] = [:]
     /// Bumped whenever the session changes, so a late response from the old
@@ -74,13 +84,15 @@ final class BodianMusicAPI {
     var isLoggedIn: Bool { Self.validSession(credentials) }
 
     init(configuration: URLSessionConfiguration = .ephemeral, persistsSession: Bool = false,
-         deviceID: String? = nil, now: @escaping () -> Date = Date.init) {
+         deviceID: String? = nil, now: @escaping () -> Date = Date.init,
+         favoriteRequestGuard: (() async throws -> Void)? = nil) {
         configuration.timeoutIntervalForRequest = 15
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
         session = URLSession(configuration: configuration)
         self.persistsSession = persistsSession
         self.now = now
+        self.favoriteRequestGuard = favoriteRequestGuard
         if let deviceID { self.deviceID = deviceID }
         else if let saved = ProviderCredentialDefaults.shared.dictionary(forKey: Self.deviceKey)?["id"] as? String,
                 Self.validDeviceID(saved) { self.deviceID = saved }
@@ -507,6 +519,109 @@ final class BodianMusicAPI {
             throw ProviderRequestError.unknown("未找到波点音乐「我喜欢」歌单，请刷新音乐库后重试")
         }
         try await updatePlaylist(id, musicIDs: [musicID], remove: !liked)
+    }
+
+    // MARK: Account-bound favorite sync
+
+    func favoriteSearchSongs(keyword: String, limit: Int = 100) async throws -> [ProviderSong] {
+        let account = credentials
+        guard Self.validSession(account) else { throw BodianError.authRequired }
+        let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, keyword.count <= 500 else { return [] }
+        let json = try await favoriteCall("/api/search/music/list", params: [("keyword", keyword), ("correct", "1")]
+            + Self.page(limit: limit, offset: 0, firstPage: 0), account: account)
+        guard let data = json["data"] as? [String: Any],
+              let rows = data["resultList"] as? [[String: Any]] else { throw BodianError.invalidResponse }
+        return rows.prefix(min(max(limit, 1), 100)).compactMap(Self.song)
+    }
+
+    /// Unlike catalog pagination, absence requires a real list and a complete reported total.
+    func favoriteIsLiked(nativeID: String) async throws -> Bool {
+        let account = try favoriteAccount(nativeID: nativeID)
+        let playlistID = try await favoritePlaylistID(account: account, refresh: true)
+        var page = 1, ids = Set<String>(), expectedTotal: Int?
+        while page <= 200 {
+            let json = try await favoriteCall("/api/service/playlist/\(playlistID)/musicList", params: [
+                ("source", "5"), ("pn", String(page)), ("rn", "100")
+            ], account: account)
+            guard let data = json["data"] as? [String: Any],
+                  let rows = data["resultList"] as? [[String: Any]] ?? data["list"] as? [[String: Any]],
+                  let total = Int(Self.string(data["total"])), total >= 0 else { throw BodianError.invalidResponse }
+            if let expectedTotal, expectedTotal != total { throw BodianError.invalidResponse }
+            expectedTotal = total
+            for row in rows {
+                guard let id = Self.idString(row["id"]) else { throw BodianError.invalidResponse }
+                ids.insert(id)
+            }
+            if page * 100 >= total {
+                let found = ids.contains(nativeID)
+                guard found || ids.count == total else { throw BodianError.invalidResponse }
+                return found
+            }
+            page += 1 // Missing/unavailable rows do not truncate the remaining pages.
+        }
+        throw BodianError.invalidResponse
+    }
+
+    /// A single add request. The preceding state read normally supplies the cached target list.
+    func favoriteEnsureLiked(nativeID: String, onWillWrite: (() async throws -> Void)? = nil) async throws {
+        let account = try favoriteAccount(nativeID: nativeID)
+        let id = try await favoritePlaylistID(account: account, refresh: false)
+        guard let playlistID = Int64(id), let musicID = Int64(nativeID) else { throw BodianError.invalidResponse }
+        try await favoriteCall("/api/service/playlist/music", body: [
+            "playListId": playlistID, "musicIdList": [musicID]
+        ], method: "POST", signed: true, account: account, onWillWrite: onWillWrite)
+    }
+
+    private func favoriteAccount(nativeID: String) throws -> [String: String] {
+        let account = credentials
+        guard Self.validSession(account) else { throw BodianError.authRequired }
+        guard Self.idString(nativeID) != nil else { throw MusicProviderError.missingTrack }
+        return account
+    }
+
+    private func favoritePlaylistID(account: [String: String], refresh: Bool) async throws -> String {
+        if !refresh, let saved = favoritePlaylistSnapshot, saved.account == account { return saved.id }
+        let uid = account["userid"] ?? ""
+        let json = try await favoriteCall("/api/service/playlist/fond", params: [
+            ("userId", uid), ("fromUid", uid)
+        ], account: account)
+        guard let data = json["data"] as? [String: Any],
+              let reference = Self.playlist(data, source: 5, ownerID: uid)?.bodian else { throw BodianError.invalidResponse }
+        favoritePlaylistSnapshot = (account, reference.playlistID)
+        return reference.playlistID
+    }
+
+    /// Explicit snapshot credentials avoid mutable fallback and never expire a global session.
+    @discardableResult
+    private func favoriteCall(_ path: String, params: [(String, String)] = [], body: [String: Any]? = nil,
+                              method: String = "GET", signed: Bool = false,
+                              account: [String: String], onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
+        var request = try request(path, params: params, body: body, method: method, signed: signed, account: account)
+        request.timeoutInterval = 15
+        try await checkFavoriteRequest(account: account)
+        try await onWillWrite?()
+        let data: Data, response: URLResponse
+        do { (data, response) = try await session.data(for: request, delegate: BodianFavoriteNoRedirect()) }
+        catch {
+            try await checkFavoriteRequest(account: account)
+            throw error // An uncertain write is not retried by the provider.
+        }
+        try await checkFavoriteRequest(account: account)
+        guard let http = response as? HTTPURLResponse else { throw BodianError.invalidResponse }
+        if http.statusCode == 401 { throw BodianError.authRequired }
+        guard (200..<300).contains(http.statusCode) else { throw ProviderRequestError.httpStatus(http.statusCode, "") }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw BodianError.invalidResponse }
+        try Self.check(json)
+        return json
+    }
+
+    private func checkFavoriteRequest(account: [String: String]) async throws {
+        try Task.checkCancellation()
+        guard credentials["userid"] == account["userid"], credentials["token"] == account["token"] else { throw CancellationError() }
+        try await favoriteRequestGuard?()
+        try Task.checkCancellation()
+        guard credentials["userid"] == account["userid"], credentials["token"] == account["token"] else { throw CancellationError() }
     }
 
     // MARK: Playback

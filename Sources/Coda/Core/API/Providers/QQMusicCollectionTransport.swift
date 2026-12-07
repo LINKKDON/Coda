@@ -40,8 +40,11 @@ actor QQMusicCollectionTransport {
     private let defaultsKey = "qq.collection-device.v1"
     private var device: Device
     private var bootstrap: Task<Device, Error>?
+    private let favoriteRequestGuard: (() async throws -> Void)?
 
-    init(configuration: URLSessionConfiguration, persistDevice: Bool) {
+    init(configuration: URLSessionConfiguration, persistDevice: Bool,
+         favoriteRequestGuard: (() async throws -> Void)? = nil) {
+        self.favoriteRequestGuard = favoriteRequestGuard
         defaults = persistDevice ? .standard : nil
         if let data = defaults?.data(forKey: defaultsKey), let saved = try? JSONDecoder().decode(Device.self, from: data) {
             device = saved
@@ -52,11 +55,14 @@ actor QQMusicCollectionTransport {
     }
 
     func call(_ module: String, _ method: String, _ param: [String: Any], credential: QQMusicCollectionCredential,
+              onWillWrite: (() async throws -> Void)? = nil,
               isCurrent: () -> Bool) async throws -> [String: Any] {
         let device = try await readyDevice()
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
-        return try await Self.rpc(session, device: device, module: module, method: method, param: param, credential: credential)
+        return try await Self.rpc(session, device: device, module: module, method: method, param: param,
+                                  credential: credential, favoriteRequestGuard: favoriteRequestGuard,
+                                  onWillWrite: onWillWrite)
     }
 
     func loginCall(_ method: String, params: [String: Any], comm: [String: Any] = [:],
@@ -99,7 +105,9 @@ actor QQMusicCollectionTransport {
         request.httpBody = ciphertext.base64EncodedData()
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
+        try await favoriteRequestGuard?()
         let (bytes, response) = try await session.data(for: request)
+        try await favoriteRequestGuard?()
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) else {
             throw ProviderRequestError.network
         }
@@ -119,6 +127,31 @@ actor QQMusicCollectionTransport {
     }
 
     private func readyDevice() async throws -> Device {
+        // Sync runs in the caller task: cancellation must stop the next bootstrap/RPC request.
+        // The existing shared bootstrap/cache path is deliberately unchanged.
+        if let favoriteRequestGuard {
+            try await favoriteRequestGuard()
+            if let expires = device.qimeiExpiry, expires > Date(), device.sid != nil { return device }
+            var prepared = device
+            if (prepared.qimeiExpiry ?? .distantPast) <= Date() {
+                do {
+                    try await Self.fetchQIMEI(session, device: &prepared, at: Date(), favoriteRequestGuard: favoriteRequestGuard)
+                } catch let error as QimeiClockError {
+                    try await Self.fetchQIMEI(session, device: &prepared, at: error.serverTime, favoriteRequestGuard: favoriteRequestGuard)
+                }
+            }
+            let data = try await Self.rpc(session, device: prepared, module: "music.getSession.session",
+                method: "GetSession", param: ["uid": prepared.uid ?? "", "vkey": 0, "caller": 0],
+                favoriteRequestGuard: favoriteRequestGuard)
+            let info = data["session"] as? [String: Any]
+            guard let uid = Self.identifier(info?["uid"]), let sid = Self.identifier(info?["sid"]) else {
+                throw ProviderRequestError.decoding("QQ Music GetSession")
+            }
+            prepared.uid = uid
+            prepared.sid = sid
+            device = prepared
+            return prepared
+        }
         if let bootstrap { return try await bootstrap.value }
         if let expires = device.qimeiExpiry, expires > Date(), device.sid != nil { return device }
 
@@ -191,7 +224,9 @@ actor QQMusicCollectionTransport {
 
     private static func rpc(_ session: URLSession, device: Device, module: String, method: String,
                             param: [String: Any], credential: QQMusicCollectionCredential? = nil,
-                            overrides: [String: Any] = [:]) async throws -> [String: Any] {
+                            overrides: [String: Any] = [:],
+                            favoriteRequestGuard: (() async throws -> Void)? = nil,
+                            onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
         var comm = device.comm
         var request = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!, timeoutInterval: 25)
         request.httpMethod = "POST"
@@ -207,7 +242,11 @@ actor QQMusicCollectionTransport {
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "comm": comm, "req_0": ["module": module, "method": method, "param": param]
         ])
+        try await favoriteRequestGuard?()
+        try await onWillWrite?()
+        if favoriteRequestGuard != nil { try Task.checkCancellation() }
         let (bytes, response) = try await session.data(for: request)
+        try await favoriteRequestGuard?()
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) else {
             throw ProviderRequestError.network
         }
@@ -235,7 +274,8 @@ actor QQMusicCollectionTransport {
 
     private struct QimeiClockError: Error { let serverTime: Date }
 
-    private static func fetchQIMEI(_ session: URLSession, device: inout Device, at date: Date) async throws {
+    private static func fetchQIMEI(_ session: URLSession, device: inout Device, at date: Date,
+                                   favoriteRequestGuard: (() async throws -> Void)? = nil) async throws {
         let timestamp = Int(date.timeIntervalSince1970)
         let appKey = "0AND0HD6FE4HY80F"
         let key = randomHex(16)
@@ -289,7 +329,9 @@ actor QQMusicCollectionTransport {
                 "extra": extra
             ]
         ])
+        try await favoriteRequestGuard?()
         let (bytes, response) = try await session.data(for: request)
+        try await favoriteRequestGuard?()
         let http = response as? HTTPURLResponse
         let outer = dictionary(bytes)
         let inner = dictionary(outer?["data"])

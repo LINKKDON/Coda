@@ -131,7 +131,7 @@ final class MusicAccountManager: ObservableObject {
         guard !accounts.isEmpty else { throw TransferError.empty }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(LoginTransfer(format: "coda-login", version: 1, accounts: accounts))
+        let data = try encoder.encode(LoginTransfer(format: CodaIdentity.loginTransferFormat, version: 1, accounts: accounts))
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -139,7 +139,7 @@ final class MusicAccountManager: ObservableObject {
     static func decodeLoginTransfer(_ text: String) throws -> LoginTransfer {
         guard text.utf8.count <= 5_000_000,
               let transfer = try? JSONDecoder().decode(LoginTransfer.self, from: Data(text.utf8)),
-              transfer.format == "coda-login", transfer.version == 1,
+              transfer.format == CodaIdentity.loginTransferFormat, transfer.version == 1,
               !transfer.accounts.isEmpty, transfer.accounts.count <= 100 else { throw TransferError.invalid }
         return transfer
     }
@@ -288,6 +288,9 @@ final class MusicAccountManager: ObservableObject {
         case .bodian: try BodianMusicAPI.shared.restore(item.credentials)
         case .kugou: KugouMusicAuth.shared.restore(item.credentials)
         }
+        if FavoriteSyncPreferences.shared.enabled {
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
+        }
     }
 
     /// The account each platform's own session belongs to, whether or not it is active.
@@ -333,6 +336,9 @@ final class MusicAccountManager: ObservableObject {
         var next = accounts
         next[index].credentials = credentials
         try? persist(next)
+        if FavoriteSyncPreferences.shared.enabled {
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
+        }
     }
     func saveAndActivate(provider: MusicProvider, credentials: [String: String], nickname: String) async throws {
         guard provider != .netease, !isSwitching else { throw MusicProviderError.unsupported }
@@ -361,6 +367,9 @@ final class MusicAccountManager: ObservableObject {
         else if provider == .qishui { try QishuiMusicAPI.shared.restore(credentials) }
         else if provider == .bodian { try BodianMusicAPI.shared.restore(credentials) }
         else { KugouMusicAuth.shared.restore(credentials) }
+        if FavoriteSyncPreferences.shared.enabled {
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
+        }
         AggregateMode.shared.setEnabled(true, provider: provider)
         await activate(provider)
     }
@@ -432,6 +441,9 @@ final class MusicAccountManager: ObservableObject {
     func forgetCurrent() throws {
         guard let id = currentID else { return }
         try persist(accounts.filter { $0.id != id })
+        if FavoriteSyncPreferences.shared.enabled {
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
+        }
     }
     func remove(_ item: MusicAccount) async throws {
         guard !isSwitching else { return }
@@ -453,6 +465,9 @@ final class MusicAccountManager: ObservableObject {
         case .qishui: try QishuiMusicAPI.shared.logout()
         case .bodian: try BodianMusicAPI.shared.logout()
         case .kugou: KugouMusicAuth.shared.logout()
+        }
+        if FavoriteSyncPreferences.shared.enabled {
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
         }
     }
 }

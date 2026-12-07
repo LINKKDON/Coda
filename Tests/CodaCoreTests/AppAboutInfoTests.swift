@@ -5,9 +5,9 @@ import Testing
 @Suite("About page information")
 struct AppAboutInfoTests {
     @Test func websiteIsTheRepositoryPagesAddress() throws {
-        let url = try #require(AppAboutInfo.pagesURL(for: "Wow-CaiCai/Coda"))
-        #expect(url.absoluteString == "https://wow-caicai.github.io/Coda/")
-        #expect(AppAboutInfo.displayAddress(url) == "wow-caicai.github.io/Coda")
+        let url = try #require(AppAboutInfo.pagesURL(for: "LINKKDON/Coda"))
+        #expect(url.absoluteString == "https://linkkdon.github.io/Coda/")
+        #expect(AppAboutInfo.displayAddress(url) == "linkkdon.github.io/Coda")
         #expect(AppAboutInfo.pagesURL(for: "invalid") == nil)
     }
 
@@ -16,6 +16,7 @@ struct AppAboutInfoTests {
         #expect(info.developer == "Owner")
         #expect(info.repositoryURL?.absoluteString == "https://github.com/Owner/Product")
         #expect(info.issuesURL?.absoluteString == "https://github.com/Owner/Product/issues")
+        #expect(info.communityURL == nil)
     }
 
     @Test func parsesNoticeTablesByLicenseColumn() {

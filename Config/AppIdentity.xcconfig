@@ -1,6 +1,8 @@
 // Shared product identity. Do not put signing credentials in this file.
+// Keep the SwiftPM product/executable name stable; branding is independent.
 CODA_APP_NAME = Coda
-CODA_BUNDLE_IDENTIFIER = wow.caicai.coda
+CODA_DISPLAY_NAME = Coda
+CODA_BUNDLE_IDENTIFIER = io.github.linkkdon.coda
 CODA_DEVELOPMENT_BUNDLE_IDENTIFIER = $(CODA_BUNDLE_IDENTIFIER).dev
-CODA_REPOSITORY = Wow-CaiCai/Coda
-CODA_DEVELOPER_NAME = Wow-CaiCai
+CODA_REPOSITORY = LINKKDON/Coda
+CODA_DEVELOPER_NAME = LINKKDON

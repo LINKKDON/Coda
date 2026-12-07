@@ -188,7 +188,7 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
     let queue: MTLCommandQueue?
     private let pipeline: MTLRenderPipelineState?
     private let slots = DispatchSemaphore(value: 3)
-    private static let logger = Logger(subsystem: "wow.caicai.coda", category: "ArtworkFlow")
+    private static let logger = Logger(subsystem: "io.github.linkkdon.coda", category: "ArtworkFlow")
 
     /// Mirrors the MSL `Uniforms`; both sides align the SIMD4 fields to 16 bytes.
     struct Uniforms {
@@ -538,7 +538,7 @@ final class ArtworkFlowFrameProducer: @unchecked Sendable {
         }
     }
 
-    private let queue = DispatchQueue(label: "wow.caicai.coda.artwork-flow", qos: .userInitiated,
+    private let queue = DispatchQueue(label: "io.github.linkkdon.coda.artwork-flow", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
     private let available = DispatchSemaphore(value: 1)
 

@@ -20,7 +20,7 @@ final class PlatformMusicAPI {
     private let url = CodaPaths.applicationSupport.appendingPathComponent("platform-catalog.json")
     private var loadedCatalog: Catalog?
     private var catalogLoad: Task<Catalog, Never>?
-    private let catalogWriter = DispatchQueue(label: "wow.caicai.coda.platform-catalog", qos: .utility)
+    private let catalogWriter = DispatchQueue(label: "io.github.linkkdon.coda.platform-catalog", qos: .utility)
     private var saveTask: Task<Void, Never>?
     private var saveAfter: ContinuousClock.Instant = .now
     private var qqFMAccount: String?

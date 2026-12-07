@@ -10,7 +10,7 @@ struct KugouLiveAccountProbeTests {
     private static func devCredentials() throws -> [String: String] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "wow.caicai.coda.dev.music-accounts", "-a", "beans.kugou.auth.v2", "-w"]
+        process.arguments = ["find-generic-password", "-s", "io.github.linkkdon.coda.dev.music-accounts", "-a", "beans.kugou.auth.v2", "-w"]
         let pipe = Pipe(); process.standardOutput = pipe; process.standardError = Pipe()
         try process.run()
         let raw = pipe.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()

@@ -19,7 +19,7 @@ final class LocalPlaybackHistory: ObservableObject {
         case clear
     }
 
-    private nonisolated static let log = Logger(subsystem: "wow.caicai.coda", category: "local-history")
+    private nonisolated static let log = Logger(subsystem: "io.github.linkkdon.coda", category: "local-history")
 
     @Published private(set) var records: [RecentSongPlayRecord] = []
     @Published private(set) var isLoaded = false

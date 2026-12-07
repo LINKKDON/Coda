@@ -301,11 +301,30 @@ extension QishuiMusicAPI {
         return try await signedPCRequest(path: path, payload: payload)
     }
 
+    /// Favorite-only overload keeps the captured account and marks only the final mutation send.
+    func signedPCPost(path: String, payload: [String: Any], account: [String: String],
+                      onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
+        try await favoriteSignedPCRequest(path: path, payload: payload, account: account, onWillWrite: onWillWrite)
+    }
+
     /// Signed PC request. A nil payload sends a GET with `parameters` in the query;
     /// anonymous callers (search) use it too, since upstream now drops unsigned search
     /// requests with an empty 200 body.
     func signedPCRequest(path: String, parameters: [String: String] = [:], payload: [String: Any]? = nil) async throws -> [String: Any] {
-        let account = credentials
+        try await performSignedPCRequest(path: path, parameters: parameters, payload: payload, account: credentials)
+    }
+
+    /// Favorite sync passes its captured account and opts into guarded, single-attempt transport.
+    func favoriteSignedPCRequest(path: String, parameters: [String: String] = [:], payload: [String: Any]? = nil,
+                                  account: [String: String], onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
+        do { return try await performSignedPCRequest(path: path, parameters: parameters, payload: payload, account: account,
+                                                    favorite: true, onWillWrite: onWillWrite) }
+        catch QishuiError.business(1000016) { throw QishuiError.expiredLogin }
+    }
+
+    private func performSignedPCRequest(path: String, parameters: [String: String] = [:], payload: [String: Any]? = nil,
+                                        account: [String: String], favorite: Bool = false,
+                                        onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
         let timestamp = Int64(now().timeIntervalSince1970 * 1000)
         let device = String(timestamp)
         let query = [
@@ -341,9 +360,11 @@ extension QishuiMusicAPI {
         ])
         let signed: Data, signerResponse: URLResponse
         do {
-            (signed, signerResponse) = try await session.data(for: sign, delegate: QishuiNoRedirect())
+            if favorite { (signed, signerResponse) = try await favoriteData(for: sign, account: account) }
+            else { (signed, signerResponse) = try await session.data(for: sign, delegate: QishuiNoRedirect()) }
         } catch {
             try Task.checkCancellation()
+            if favorite { throw error }
             throw QishuiError.signerFailed
         }
         guard let status = (signerResponse as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
@@ -366,9 +387,16 @@ extension QishuiMusicAPI {
         request.httpMethod = method
         request.httpBody = bytes
         request.allHTTPHeaderFields = headers
-        let (data, response) = try await session.data(for: request, delegate: QishuiNoRedirect())
+        let data: Data, response: URLResponse
+        if favorite {
+            (data, response) = try await favoriteData(for: request, account: account,
+                                                     onWillWrite: payload == nil ? nil : onWillWrite)
+        } else { (data, response) = try await session.data(for: request, delegate: QishuiNoRedirect()) }
         try Task.checkCancellation()
         guard isCurrentSession(account) else { throw CancellationError() }
+        if favorite, let status = (response as? HTTPURLResponse)?.statusCode, [401, 403].contains(status) {
+            throw QishuiError.expiredLogin
+        }
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
               !data.isEmpty else { throw QishuiError.signerFailed }
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QishuiError.invalidResponse }

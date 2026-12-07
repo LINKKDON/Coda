@@ -26,6 +26,9 @@ jobs:
         with:
           fetch-depth: 0 # full history: build number = commit count
 
+      - name: Check product identity
+        run: python3 Scripts/check-product-identity.py
+
       - name: Check pinned Xcode
         run: |
           [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
@@ -70,6 +73,7 @@ jobs:
           source Scripts/app-identity.sh
           [ "$GITHUB_REPOSITORY" = "$REPO" ] || { echo "Release repository mismatch" >&2; exit 1; }
           echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          echo "DISPLAY_NAME=$DISPLAY_NAME" >> "$GITHUB_ENV"
 
       - name: Derive version
         run: |
@@ -115,7 +119,7 @@ jobs:
       - name: Codesign (Developer ID, hardened runtime)
         if: env.MAC_SIGNING == 'developer-id'
         run: |
-          APP=".build/app/$APP_NAME.app"
+          APP=".build/app/$DISPLAY_NAME.app"
           FW="$APP/Contents/Frameworks/Sparkle.framework"
           codesign -f -o runtime --preserve-metadata=entitlements \
             -s "$SIGN_IDENTITY" "$FW/Versions/B/XPCServices/Downloader.xpc"
@@ -133,7 +137,7 @@ jobs:
           # Without a Developer ID, sign every nested component ad-hoc so the
           # bundle verifies and runs on Apple silicon. No hardened runtime:
           # library validation would refuse Sparkle's differently signed code.
-          APP=".build/app/$APP_NAME.app"
+          APP=".build/app/$DISPLAY_NAME.app"
           codesign --force --deep --sign - "$APP"
           codesign --verify --deep --strict "$APP"
 
@@ -144,7 +148,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          APP=".build/app/$APP_NAME.app"
+          APP=".build/app/$DISPLAY_NAME.app"
           ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
           xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
@@ -157,7 +161,7 @@ jobs:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           mkdir -p dist
-          ditto -c -k --keepParent ".build/app/$APP_NAME.app" "dist/$APP_NAME-$VERSION.zip"
+          ditto -c -k --keepParent ".build/app/$DISPLAY_NAME.app" "dist/$APP_NAME-$VERSION.zip"
           if [ "$MAC_UPDATES" != 1 ]; then exit 0; fi
           cp "$RUNNER_TEMP/$APP_NAME-$VERSION.html" dist/
 
@@ -208,7 +212,7 @@ jobs:
             gh release delete "$GITHUB_REF_NAME" --yes
           fi
           gh release create "$GITHUB_REF_NAME" \
-            --title "$APP_NAME $VERSION" \
+            --title "$DISPLAY_NAME $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             "${ASSETS[@]}"
 

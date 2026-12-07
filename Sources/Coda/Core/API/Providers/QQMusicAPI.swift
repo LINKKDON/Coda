@@ -25,6 +25,7 @@ final class QQMusicAPI {
     private let session: URLSession
     private let authentication: QQMusicAuth?
     private let collections: QQMusicCollectionTransport
+    private let favoriteRequestGuard: (() async throws -> Void)?
     private let vkeyCache = QQMusicPlaybackCache<VkeyAnswer>()
     private let detailCache = QQMusicPlaybackCache<QQSongPlaybackDetail?>()
     private let loginValidity = QQLoginValidityMemory()
@@ -32,15 +33,18 @@ final class QQMusicAPI {
     private let slowHosts = QQSlowHostMemory()
     private var currentAuth: QQMusicAuth { authentication ?? .shared }
 
-    init(configuration: URLSessionConfiguration? = nil, authentication: QQMusicAuth? = nil) {
+    init(configuration: URLSessionConfiguration? = nil, authentication: QQMusicAuth? = nil,
+         favoriteRequestGuard: (() async throws -> Void)? = nil) {
         self.authentication = authentication
+        self.favoriteRequestGuard = favoriteRequestGuard
         let config = configuration ?? URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
         session = URLSession(configuration: config)
-        collections = QQMusicCollectionTransport(configuration: config, persistDevice: configuration == nil)
+        collections = QQMusicCollectionTransport(configuration: config, persistDevice: configuration == nil,
+                                                favoriteRequestGuard: favoriteRequestGuard)
     }
 
     func loginCall(_ method: String, params: [String: Any], comm: [String: Any] = [:],
@@ -681,6 +685,37 @@ final class QQMusicAPI {
             guard !page.isEmpty else { throw ProviderRequestError.decoding("QQ Music repeated owned playlist page") }
         }
         return Array(result.prefix(limit))
+    }
+
+    /// Snapshot-only primitives for AccountFavoriteClient. The caller owns read-before-write/confirmation.
+    func favoriteIsLiked(nativeID: String) async throws -> Bool {
+        let credential = try collectionCredential()
+        return try await fanStatus("Song", "IsSongFanByMid", id: nativeID,
+            fields: ["v_songMid": [nativeID]], credential: credential)
+    }
+
+    func favoriteEnsureLiked(song: ProviderSong, onWillWrite: (() async throws -> Void)? = nil) async throws {
+        guard let mid = song.qqMid, !mid.isEmpty else { throw MusicProviderError.missingTrack }
+        let credential = try collectionCredential()
+        let detail = try await collectionOperation("music.pf_song_detail_svr", "get_song_detail_yqq",
+            ["song_type": 0, "song_mid": mid], credential: credential)
+        guard let track = detail["track_info"] as? [String: Any], track["mid"] as? String == mid,
+              let remoteID = Int(Self.text(track["id"])), remoteID > 0,
+              song.id <= 0 || song.id == remoteID else {
+            throw ProviderRequestError.decoding("QQ Music favorite song identity")
+        }
+        let data = try await collectionOperation("music.musicasset.PlaylistDetailWrite", "AddSonglist",
+            ["dirId": 201, "v_songInfo": [["songId": remoteID, "songType": 0]]], credential: credential,
+            onWillWrite: onWillWrite)
+        try checkCollectionResult(data, key: "retCode")
+        // retCode 0 is an acceptance, not confirmation. Some successful upstream replies omit result;
+        // AccountFavoriteClient still performs its independent state read and records uncertainty.
+        if let result = data["result"] as? [String: Any] {
+            guard let dir = result["dirId"] as? Int, let tid = Int(Self.text(result["tid"])),
+                  (dir == 201 && tid > 0) || (dir == 0 && tid == 0) else {
+                throw ProviderRequestError.decoding("QQ Music favorite directory")
+            }
+        }
     }
 
     func like(songID: Int, songmid: String, liked: Bool) async throws {
@@ -2565,8 +2600,19 @@ final class QQMusicAPI {
     }
 
     private func collectionOperation(_ module: String, _ method: String, _ params: [String: Any],
-                                     credential: QQMusicCollectionCredential) async throws -> [String: Any] {
+                                     credential: QQMusicCollectionCredential,
+                                     onWillWrite: (() async throws -> Void)? = nil) async throws -> [String: Any] {
         guard currentAuth.collectionCredential?.matchesLogin(credential) == true else { throw CancellationError() }
+        if let favoriteRequestGuard {
+            // A sync client never renews or replaces its captured account credentials.
+            try await favoriteRequestGuard()
+            let data = try await collections.call(module, method, params, credential: credential,
+                                                   onWillWrite: onWillWrite) {
+                self.currentAuth.collectionCredential?.matchesLogin(credential) == true
+            }
+            try await favoriteRequestGuard()
+            return data
+        }
         do {
             let data = try await collections.call(module, method, params, credential: credential) {
                 self.currentAuth.collectionCredential?.matchesLogin(credential) == true

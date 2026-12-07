@@ -26,8 +26,8 @@ struct AppAboutInfo {
     var repositoryURL: URL? { URL(string: "https://github.com/\(repository)") }
     var issuesURL: URL? { repositoryURL?.appendingPathComponent("issues") }
     var releasesURL: URL? { repositoryURL?.appendingPathComponent("releases") }
-    /// Invite link of the project's Telegram community group.
-    var communityURL: URL? { URL(string: "https://t.me/+pn4N_e-CBCZiMTc9") }
+    /// No fork-owned community has been configured; hide the upstream invite.
+    var communityURL: URL? { nil }
     /// The project site is the repository's GitHub Pages address.
     var websiteURL: URL? { Self.pagesURL(for: repository) }
 

@@ -12,7 +12,7 @@ PRODUCT_NAME = CodaIOS
 PRODUCT_BUNDLE_IDENTIFIER = $(CODA_BUNDLE_IDENTIFIER)
 // PRODUCT_DISPLAY_NAME is not a real build setting; the Home Screen
 // name comes from CFBundleDisplayName.
-INFOPLIST_KEY_CFBundleDisplayName = $(CODA_APP_NAME)
+INFOPLIST_KEY_CFBundleDisplayName = $(CODA_DISPLAY_NAME)
 // CodaReleaseRepository and CodaDeveloperName are declared in Config/Info.plist.
 MARKETING_VERSION = 0.1.5
 CURRENT_PROJECT_VERSION = 1

@@ -132,6 +132,7 @@ final class AccountStore: ObservableObject {
         likedTrackIDs = []; userPlaylists = []; likedAlbums = []; likedArtists = []
         libraryRefresh.invalidate(); sublistsRefresh.invalidate()
         SidebarResources.resetAccount()
+        FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
         await bootstrap()
     }
 
@@ -182,7 +183,10 @@ final class AccountStore: ObservableObject {
         guard libraryRefresh.accepts(ticket), mutation == mutationRevision, authenticatedAccountID == uid,
               authentication == NeteaseClient.shared.authenticationFingerprint else { return }
         userPlaylists = fetchedPlaylists ?? userPlaylists
-        if let ids = fetchedLiked, pendingLikes == 0 { likedTrackIDs = Set(ids) }
+        if let ids = fetchedLiked, pendingLikes == 0 {
+            likedTrackIDs = Set(ids)
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
+        }
         success = fetchedPlaylists != nil && fetchedLiked != nil && pendingLikes == 0
         saveSnapshot()
         syncPlaylistContents()
@@ -311,16 +315,28 @@ final class AccountStore: ObservableObject {
         libraryRefresh.invalidate()
         let like = !likedTrackIDs.contains(trackID)
         let scope = offlineScope
+        // An unlike intent revokes queued cross-platform work immediately, even before this request finishes.
+        if !like, FavoriteSyncPreferences.shared.enabled {
+            PlayerService.shared.favoriteSyncUnlikeRequested(trackID: trackID)
+        }
         // Optimistic update
         if like { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
+        var succeeded = false
         do {
             try await NeteaseAPI.likeTrack(id: trackID, like: like)
+            succeeded = true
         } catch {
             guard session == sessionRevision, scope == offlineScope else { return }
             if like { likedTrackIDs.remove(trackID) } else { likedTrackIDs.insert(trackID) }
             ToastCenter.shared.show(error.localizedDescription)
         }
         guard session == sessionRevision, scope == offlineScope else { return }
+        // Never fan out an optimistic red heart or a superseded unlike.
+        if succeeded, like, likedTrackIDs.contains(trackID) {
+            if FavoriteSyncPreferences.shared.enabled {
+                PlayerService.shared.favoriteSyncLikeSucceeded(trackID: trackID)
+            }
+        }
         saveSnapshot()
         libraryRevision += 1
         NowPlayingManager.shared.refreshLikeState()
@@ -469,6 +485,7 @@ final class AccountStore: ObservableObject {
             success = true
             sublistsError = nil
             libraryRevision += 1
+            FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
         } catch is CancellationError { return }
         catch { sublistsError = error.localizedDescription }
     }
@@ -488,6 +505,7 @@ final class AccountStore: ObservableObject {
             likedAlbums = []
             likedArtists = []
         }
+        FavoriteSyncCoordinator.shared.reevaluateCurrentTrack()
     }
 
     private func saveSnapshot() {

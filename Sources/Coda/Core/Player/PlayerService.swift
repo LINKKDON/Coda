@@ -105,6 +105,9 @@ final class PlayerService: ObservableObject {
     @Published private(set) var autoMixQueue: [Track] = []
     @Published private(set) var playNextList: [Track] = []
     @Published private(set) var currentIndex = -1
+    private var favoriteSyncPlayback = FavoriteSyncPlaybackTrigger()
+    /// Logical song selected by the user, independent of an automatically ranked audio source.
+    var originalTrack: Track? { favoriteSyncPlayback.originalTrack }
     @Published private(set) var currentTrack: Track? {
         didSet {
             guard currentTrack?.id != oldValue?.id else { return }
@@ -147,7 +150,14 @@ final class PlayerService: ObservableObject {
             || (isPlaying && (trackResolution?.generation == resolveGeneration || isBuffering))
     }
     @Published private(set) var isPlaying = false {
-        didSet { updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting() }
+        didSet {
+            updateLyricsCursor(at: livePlaybackTime)
+            samplePlaybackReporting()
+            if !isPlaying {
+                favoriteSyncPlayback.suspend()
+                FavoriteSyncCoordinator.shared.playbackStopped()
+            }
+        }
     }
     @Published private(set) var isBuffering = false {
         didSet { updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting() }
@@ -594,7 +604,7 @@ final class PlayerService: ObservableObject {
         // Still the same step through the queue: keep how it was reached.
         let failures = consecutiveFailures
         pendingAutoAdvance = currentWasAdvanced
-        startPlaying(version, followsPlatformOrder: false)
+        startPlaying(version, followsPlatformOrder: false, preservingFavoriteOrigin: true)
         consecutiveFailures = failures
     }
 
@@ -646,7 +656,7 @@ final class PlayerService: ObservableObject {
             return
         } else if !deckLoaded {
             // Restored session: re-resolve the source.
-            startPlaying(track, resumeAt: progress, followsPlatformOrder: false)
+            startPlaying(track, resumeAt: progress, followsPlatformOrder: false, preservingFavoriteOrigin: true)
             return
         } else if enginePaused {
             engine.resume()
@@ -1428,7 +1438,7 @@ final class PlayerService: ObservableObject {
     ///   the user or by the account order, so the song plays as given.
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0,
-                              followsPlatformOrder: Bool = true) {
+                              followsPlatformOrder: Bool = true, preservingFavoriteOrigin: Bool = false) {
         fmLoadID = nil
         cancelQishuiFeedLoad()
         qishuiFeedDrained = false
@@ -1466,6 +1476,8 @@ final class PlayerService: ObservableObject {
         enginePaused = false
 
         currentTrack = track
+        favoriteSyncPlayback.prepare(track, preservingOrigin: preservingFavoriteOrigin)
+        FavoriteSyncCoordinator.shared.playbackStopped()
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
         duration = track.duration
@@ -3157,6 +3169,8 @@ final class PlayerService: ObservableObject {
         }
 
         currentTrack = next
+        favoriteSyncPlayback.prepare(next)
+        FavoriteSyncCoordinator.shared.playbackStopped()
         historySession = nil
         scrobbleStartIfNeeded(next)
         activeDeck = deck
@@ -3775,6 +3789,21 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Scrobble
 
+    /// Only a successful user mutation may promote the currently playing audio version.
+    func favoriteSyncLikeSucceeded(trackID: Int) {
+        if let track = favoriteSyncPlayback.likeSource(track: currentTrack, trackID: trackID,
+                                                      advancing: isPlaying && !isBuffering) {
+            FavoriteSyncCoordinator.shared.playbackStarted(track)
+        }
+        FavoriteSyncCoordinator.shared.likeChanged(trackID: trackID, liked: true)
+    }
+
+    func favoriteSyncUnlikeRequested(trackID: Int) {
+        for id in favoriteSyncPlayback.unlikeTrackIDs(requestedID: trackID, currentTrack: currentTrack) {
+            FavoriteSyncCoordinator.shared.likeChanged(trackID: id, liked: false)
+        }
+    }
+
     private func samplePlaybackReporting() {
         guard !isScrubbing else { return }
         samplePlaybackReporting(position: engine.position(of: activeDeck),
@@ -3786,6 +3815,9 @@ final class PlayerService: ObservableObject {
         kugouReporter.sample(position: position, advancing: advancing)
         cloudHistoryReporter.sample(position: position, advancing: advancing)
         localHistory.sample(position: position, advancing: advancing)
+        if let original = favoriteSyncPlayback.sample(position: position, advancing: advancing) {
+            FavoriteSyncCoordinator.shared.playbackStarted(original)
+        }
     }
 
     /// Tell the server the track started, once per track. Called from the
@@ -4407,6 +4439,7 @@ final class PlayerService: ObservableObject {
         syncQueueOrderSelector()
         currentIndex = session.currentIndex
         currentTrack = session.currentTrack
+        favoriteSyncPlayback.prepare(session.currentTrack)
         playbackAccountID = session.accountID
         playNextList = session.playNext
         qishuiContinuation.reset()
@@ -4448,6 +4481,7 @@ final class PlayerService: ObservableObject {
         qishuiFeedDrained = false
         queue = []; shuffledQueue = []; autoMixQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
+        favoriteSyncPlayback.clear()
         recentContexts = []; source = .none
         progress = 0; duration = 0
         isPlaying = false; isBuffering = false; isFMMode = false
@@ -4500,6 +4534,7 @@ final class PlayerService: ObservableObject {
            let idx = activeQueue.firstIndex(where: { $0.id == id }) {
             currentIndex = idx
             currentTrack = activeQueue[idx]
+            favoriteSyncPlayback.prepare(activeQueue[idx])
             duration = activeQueue[idx].duration
             NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration)
         }

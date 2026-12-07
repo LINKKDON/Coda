@@ -19,10 +19,10 @@ async def deploy(app: Path, udid: str) -> None:
     configuration = Path(__file__).resolve().parent.parent / 'Config/AppIdentity.xcconfig'
     identity = next(line.split('=', 1)[1].strip() for line in configuration.read_text().splitlines()
                     if line.startswith('CODA_BUNDLE_IDENTIFIER ='))
-    # Real devices use .dev2: the free team can no longer register .dev (expired App ID).
+    # Keep physical-device builds in a separate namespace from desktop/simulator builds.
     expected = identity + '.dev2'
     if info.get('CFBundleIdentifier') != expected:
-        raise RuntimeError('Expected a signed Coda Dev app bundle')
+        raise RuntimeError(f'Expected a signed development app bundle: {expected}')
     device = await usbmux.select_device(udid, connection_type='Network')
     if device is None:
         raise RuntimeError('iPad Network connection unavailable; USB fallback is disabled')
