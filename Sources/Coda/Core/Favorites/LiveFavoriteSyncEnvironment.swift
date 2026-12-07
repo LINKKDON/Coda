@@ -145,9 +145,9 @@ final class LiveFavoriteSyncEnvironment: FavoriteSyncEnvironment {
         switch provider {
         case .netease: return NeteaseClient.shared.isLoggedIn ? NeteaseClient.shared.authenticationCookies() : nil
         case .qq: return QQMusicAuth.shared.isLoggedIn ? QQMusicAuth.shared.exportedCredentials : nil
-        case .qishui: return QishuiMusicAPI.shared.isLoggedIn ? QishuiMusicAPI.shared.exportedCredentials : nil
+        case .qishui: return QishuiMusicAPI.shared.isLoggedIn ? QishuiMusicAPI.shared.credentials : nil
         case .kugou: return KugouMusicAuth.shared.isLoggedIn ? KugouMusicAuth.shared.exportedCredentials : nil
-        case .bodian: return BodianMusicAPI.shared.isLoggedIn ? BodianMusicAPI.shared.exportedCredentials : nil
+        case .bodian: return BodianMusicAPI.shared.isLoggedIn ? BodianMusicAPI.shared.credentials : nil
         }
     }
 
