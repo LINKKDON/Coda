@@ -29,7 +29,9 @@ env:
 jobs:
   ios-release:
     name: Build iOS Release IPA (unsigned)
-    runs-on: macos-26
+    # The arm64 pool failed to acquire a runner; Intel also ships pinned Xcode 26.3.
+    # The host architecture does not change the arm64 iPhoneOS build destination.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     defaults:
       run:

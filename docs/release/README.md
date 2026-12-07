@@ -6,7 +6,7 @@
 
 ## 仅构建 iOS Release IPA
 
-[独立 iOS 工作流](../../.github/workflows/ios-release.yml) 在 `linkkdon-independent` 分支相关源码推送时触发，也支持从 Actions 手动运行。使用固定 Xcode 26.3，面向 `generic/platform=iOS` 构建 `Release` 配置，不执行 Mac 产品构建、签名或公证，不创建标签或 GitHub Release。
+[独立 iOS 工作流](../../.github/workflows/ios-release.yml) 在 `linkkdon-independent` 分支相关源码推送时触发，也支持从 Actions 手动运行。使用 `macos-26-intel` 托管 runner 和固定 Xcode 26.3（避开 arm64 runner 容量不足导致的任务分配失败），面向 `generic/platform=iOS` 构建 `Release` 配置，不执行 Mac 产品构建、签名或公证，不创建标签或 GitHub Release。
 
 成功后在运行页面的 Artifacts 下载 `Coda-iOS-Release-<运行序号>`，内含未签名 IPA、SHA-256 校验文件与构建元数据，保存 14 天；诊断日志保存 7 天。IPA 支持 iPhone / iPad，Bundle ID 为 `io.github.linkkdon.coda`，安装前需使用自己的证书及描述文件签名。构建通过不等同于模拟器或真机功能回归通过。
 
